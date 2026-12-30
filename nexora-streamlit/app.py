@@ -24,7 +24,7 @@ def call(model, path_key, path, **kw):
     r = requests.post(env("AI_BASE_URL").rstrip("/") + env(path_key, path),
                       headers={"Authorization": f"Bearer {env('AI_API_KEY')}"}, timeout=180, **kw)
     if not r.ok:
-        raise RuntimeError(f"Provider returned {r.status_code} from {r.url}: {r.text[:300]}")
+        raise RuntimeError(f"Provider returned {r.status_code}: {r.text[:300]}")
     return r
 
 def stream_chat(history, reply):
@@ -46,14 +46,46 @@ def stream_chat(history, reply):
         reply["content"] += part
         yield part
 
+def find_link(data, keys):
+    for box in (data, data.get("result"), data.get("output")):
+        if isinstance(box, dict):
+            for key in keys:
+                if box.get(key):
+                    return box[key]
+
+def wait_for_job(job, keys):
+    headers = {"Authorization": f"Bearer {env('AI_API_KEY')}"}
+    base = env("AI_BASE_URL").rstrip("/")
+    urls = [f"{base}/status/{job['job_id']}/"]
+    if job.get("poll_url"):
+        urls += [requests.compat.urljoin(base, job["poll_url"]),
+                 requests.compat.urljoin("https://free.ai", job["poll_url"])]
+    deadline = time.time() + 300
+    last = "no reply"
+    while time.time() < deadline:
+        for url in urls:
+            r = requests.get(url, headers=headers, timeout=30)
+            last = f"{r.status_code} from {url}: {r.text[:300]}"
+            if r.ok and "json" in r.headers.get("content-type", ""):
+                data = r.json()
+                if find_link(data, keys):
+                    return data
+                if str(data.get("status", "")).lower() in ("failed", "error", "cancelled"):
+                    raise RuntimeError(f"The queued job failed: {r.text[:300]}")
+                break
+        time.sleep(3)
+    raise RuntimeError(f"Timed out waiting for the job. Last reply: {last}")
+
 def fetch_output(response, *keys):
     data = response.json()
-    for key in keys:
-        if data.get(key):
-            got = requests.get(requests.compat.urljoin(env("AI_BASE_URL"), data[key]), timeout=120)
-            got.raise_for_status()
-            return got
-    raise RuntimeError(f"No file link in the provider's reply: {response.text[:300]}")
+    if not find_link(data, keys) and data.get("job_id"):
+        data = wait_for_job(data, keys)
+    link = find_link(data, keys)
+    if not link:
+        raise RuntimeError(f"No file link in the provider's reply: {str(data)[:300]}")
+    got = requests.get(requests.compat.urljoin(env("AI_BASE_URL"), link), timeout=120)
+    got.raise_for_status()
+    return got
 
 def make_image(prompt, style="", preset="square"):
     sizes = {"square": "1024x1024", "portrait": "1024x1536", "landscape": "1536x1024"}
